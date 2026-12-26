@@ -11,44 +11,57 @@ export const handler = async (event) => {
   const results = await Promise.allSettled(
     TARGETS.map(async (target) => {
       const start = Date.now();
+      await res.body?.cancel();
       try {
-        const res = await fetch(target.url);
-        const latency = Date.now() - start;
+        const res = await fetch(target.url, {
+          signal: AbortSignal.timeout(75000),
+        });
+        const now = Date.now();
+        const latency = now - start;
+        const isUp = res.ok;
+        const status = isUp ? "UP" : "DOWN";
+        const isColdStart = isUp && latency > 3000;
+        const error = isUp ? null : `Http ${res.status}`;
         return {
-          id: target.id,
-          url: target.url,
+          serviceId: target.id,
+          status,
+          expiresAt: Math.floor(now / 1000) + 30 * 24 * 60 * 60,
           statusCode: res.status,
-          ok: res.ok,
           latencyMs: latency,
-          timestamp: new Date().toISOString(),
+          isColdStart,
+          error,
+          timestamp: now,
         };
-      } catch (error) {
+      } catch (err) {
+        const now = Date.now();
         return {
-          id: target.id,
-          url: target.url,
+          serviceId: target.id,
+          status: "DOWN",
+          expiresAt: Math.floor(now / 1000) + 30 * 24 * 60 * 60,
           statusCode: 0,
-          ok: false,
-          latencyMs: Date.now() - start,
-          error: error.message,
-          timestamp: new Date().toISOString(),
+          latencyMs: now - start,
+          isColdStart: false,
+          error:
+            err.name === "TimeoutError" ? "Timeout after 75s" : err.message,
+          timestamp: now,
         };
       }
     }),
   );
 
-  const command = new PutCommand({
-    TableName: TABLE_NAME,
-    Item: results,
-  });
+  const items = results
+    .filter((r) => r.status === "fulfilled")
+    .map((r) => r.value);
 
-  await Promise.allSettled(
-    results.map((r) =>
-      docClient.send(
-        new PutCommand({
-          TableName: TABLE_NAME,
-          Item: r.value,
-        }),
-      ),
+  const writes = await Promise.allSettled(
+    items.map((Item) =>
+      docClient.send(new PutCommand({ TableName: TABLE_NAME, Item })),
     ),
   );
+  writes.forEach((w, i) => {
+    if (w.status === "rejected") {
+      console.error(`Write failed for ${items[i].serviceId}:`, w.reason);
+    }
+  });
+  return { checked: items.length, results: items };
 };
